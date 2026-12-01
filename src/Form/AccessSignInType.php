@@ -72,7 +72,8 @@ final class AccessSignInType extends AbstractType
         parent::configureOptions($resolver);
 
         $resolver->setDefaults([
-            'csrf_protection' => false,
+            'csrf_protection' => true,
+            'csrf_token_id' => 'access_sign_in',
             'data_class' => AccessSignInRequestDTO::class,
             'attr' => [
                 'class' => 'interfacing-form ant-form ant-form-vertical p-fluid',
