@@ -30,6 +30,11 @@
       {{ form_end(reset_form) }}
     {% endif %}
 
+    <form method="post" action="{{ path('access.signout') }}">
+      <input type="hidden" name="_token" value="{{ csrf_token('access.signout') }}">
+      <button class="interfacing-button-primary" type="submit">Cancel and sign out</button>
+    </form>
+
     {% if events is defined and events is iterable %}
       <ul class="interfacing-list">
         {% for event in events %}

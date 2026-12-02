@@ -140,6 +140,12 @@ access.switch:
   controller: App\Accessing\Service\Http\Access\AccessSecurityFlowService::switchUser
   methods: [POST]
 
+# Compatibility URL uses the same protected operation and token as the canonical route.
+access.signout_legacy:
+  path: /sign-out
+  controller: App\Accessing\Service\Http\Access\AccessSecurityFlowService::signOut
+  methods: [POST]
+
 access.signout:
   path: /access/signout
   controller: App\Accessing\Service\Http\Access\AccessSecurityFlowService::signOut

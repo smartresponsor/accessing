@@ -33,7 +33,11 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
 use Symfony\Component\RateLimiter\RateLimiterFactory;
+use Symfony\Component\Security\Csrf\CsrfToken;
+use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
 
 /**
  * Defines the security flow service type and its canonical responsibility within the Accessing component.
@@ -54,6 +58,7 @@ final readonly class AccessSecurityFlowService
         private RateLimiterFactory $accessingSignUpLimiter,
         private AccessPageViewFactoryInterface $pageViewFactory,
         private AccessPageResponderInterface $pageResponder,
+        private CsrfTokenManagerInterface $csrfTokenManager,
         private string $accessingPasskeyRelyingPartyId = '',
         private string $accessingPasskeyOrigin = '',
     ) {
@@ -271,10 +276,13 @@ final readonly class AccessSecurityFlowService
      */
     public function signOut(Request $request): Response|InterfaceTemplateRenderableInterface
     {
-        $this->userAuthenticationService->signOut(
-            $this->webFlowSupport->currentUser() instanceof AccessEntity ? $this->webFlowSupport->currentUser() : null,
-            $request,
-        );
+        $this->assertSessionMutationRequest($request, 'access.signout');
+        $user = $this->webFlowSupport->currentUser();
+        if (null === $user && null === $this->userAuthenticationService->getPendingSecondFactorUserId($request->getSession())) {
+            throw new AccessDeniedHttpException('User access required.');
+        }
+
+        $this->userAuthenticationService->signOut($user, $request);
 
         return $this->webFlowSupport->redirectTo('access.signin');
     }
@@ -284,14 +292,31 @@ final readonly class AccessSecurityFlowService
      */
     public function switchUser(Request $request): Response|InterfaceTemplateRenderableInterface
     {
-        $this->userAuthenticationService->signOut(
-            $this->webFlowSupport->currentUser() instanceof AccessEntity ? $this->webFlowSupport->currentUser() : null,
-            $request,
-        );
+        $this->assertSessionMutationRequest($request, 'access.switch');
+        $user = $this->webFlowSupport->currentUser();
+        if (null === $user) {
+            throw new AccessDeniedHttpException('User access required.');
+        }
+
+        $this->userAuthenticationService->signOut($user, $request);
 
         $this->webFlowSupport->flash($request, 'info', 'Signed out. Use another user to continue.');
 
         return $this->webFlowSupport->redirectTo('access.signin');
+    }
+
+    /**
+     * Requires a route-specific, session-bound CSRF token in a POST body before any session mutation.
+     */
+    private function assertSessionMutationRequest(Request $request, string $tokenId): void
+    {
+        if (!$request->isMethod('POST')) {
+            throw new MethodNotAllowedHttpException(['POST']);
+        }
+
+        if (!$this->csrfTokenManager->isTokenValid(new CsrfToken($tokenId, $request->request->getString('_token')))) {
+            throw new AccessDeniedHttpException('Invalid CSRF token.');
+        }
     }
 
     /**
