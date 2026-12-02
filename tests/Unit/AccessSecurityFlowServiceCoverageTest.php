@@ -32,10 +32,14 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\Session\Session;
 use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
 use Symfony\Component\HttpKernel\KernelInterface;
 use Symfony\Component\RateLimiter\RateLimiterFactory;
 use Symfony\Component\RateLimiter\Storage\InMemoryStorage;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Component\Security\Csrf\CsrfToken;
+use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
 
 final class AccessSecurityFlowServiceCoverageTest extends TestCase
 {
@@ -122,21 +126,19 @@ final class AccessSecurityFlowServiceCoverageTest extends TestCase
     public function testSignOutSwitchUserAndRecoveryPagesCoverGuestAndAuthenticatedPaths(): void
     {
         $authentication = $this->createMock(AccessAuthenticationServiceInterface::class);
-        $authentication->expects(self::exactly(2))->method('signOut')->with(null, self::isInstanceOf(Request::class));
-        $guest = $this->service(authentication: $authentication);
-        $signOut = $guest->signOut($this->requestWithSession('/access/signout'));
-        $switchUser = $guest->switchUser($this->requestWithSession('/access/switch'));
+        $authentication->method('getPendingSecondFactorUserId')->willReturn(42);
+        $authentication->expects(self::once())->method('signOut')->with(null, self::isInstanceOf(Request::class));
+        $pending = $this->service(authentication: $authentication);
+        $signOut = $pending->signOut($this->sessionMutationRequest('/access/signout', 'access.signout'));
         self::assertInstanceOf(Response::class, $signOut);
-        self::assertInstanceOf(Response::class, $switchUser);
         self::assertSame('/access.signin', $signOut->headers->get('location'));
-        self::assertSame('/access.signin', $switchUser->headers->get('location'));
 
         $user = new AccessEntity('logout-flow@example.test');
         $userAuth = $this->createMock(AccessAuthenticationServiceInterface::class);
         $userAuth->expects(self::exactly(2))->method('signOut')->with($user, self::isInstanceOf(Request::class));
         $signedIn = $this->service($user, authentication: $userAuth);
-        $signedIn->signOut($this->requestWithSession('/access/signout'));
-        $signedIn->switchUser($this->requestWithSession('/access/switch'));
+        $signedIn->signOut($this->sessionMutationRequest('/access/signout', 'access.signout'));
+        $signedIn->switchUser($this->sessionMutationRequest('/access/switch', 'access.switch'));
 
         $views = [];
         $recovery = $this->service(views: $views);
@@ -147,6 +149,35 @@ final class AccessSecurityFlowServiceCoverageTest extends TestCase
         self::assertSame(200, $requestRecovery->getStatusCode());
         self::assertSame(200, $resetRecovery->getStatusCode());
         self::assertSame(['access.recover_request', 'access.recover_reset'], array_map(static fn (AccessPageViewDTO $view): string => $view->view, $views));
+    }
+
+    public function testSessionMutationDeniesInvalidTokensAndGuestAccessBeforeSignOut(): void
+    {
+        $authentication = $this->createMock(AccessAuthenticationServiceInterface::class);
+        $authentication->expects(self::never())->method('signOut');
+        $user = new AccessEntity('logout-denial@example.test');
+        $signedIn = $this->service($user, authentication: $authentication);
+        $guest = $this->service(authentication: $authentication);
+
+        foreach ([
+            [$signedIn, 'signOut', '/access/signout', ''],
+            [$signedIn, 'signOut', '/access/signout', 'access.switch'],
+            [$signedIn, 'switchUser', '/access/switch', 'access.signout'],
+            [$signedIn, 'signOut', '/sign-out', 'wrong-token'],
+            [$guest, 'signOut', '/access/signout', 'access.signout'],
+            [$guest, 'switchUser', '/access/switch', 'access.switch'],
+        ] as [$service, $method, $path, $token]) {
+            try {
+                $service->$method($this->sessionMutationRequest($path, $token));
+                self::fail('Session mutation must be rejected.');
+            } catch (AccessDeniedHttpException $exception) {
+                self::assertSame(403, $exception->getStatusCode());
+            }
+        }
+
+        $request = Request::create('/sign-out', 'GET');
+        $this->expectException(MethodNotAllowedHttpException::class);
+        $signedIn->signOut($request);
     }
 
     public function testGuestPostSignInRendersAndInvalidSecondFactorRendersError(): void
@@ -362,6 +393,11 @@ final class AccessSecurityFlowServiceCoverageTest extends TestCase
 
         $webFlowSupport = new AccessWebFlowSupportService($security, $forms, $urls, $kernel);
 
+        $csrf = $this->createMock(CsrfTokenManagerInterface::class);
+        $csrf->method('isTokenValid')->willReturnCallback(
+            static fn (CsrfToken $token): bool => '' !== $token->getValue() && $token->getId() === $token->getValue(),
+        );
+
         return new AccessSecurityFlowService(
             $webFlowSupport,
             $registration ?? $this->createMock(AccessRegistrationServiceInterface::class),
@@ -378,6 +414,7 @@ final class AccessSecurityFlowServiceCoverageTest extends TestCase
             ], new InMemoryStorage()),
             new AccessPageViewFactory(),
             $responder,
+            $csrf,
             $relyingPartyId,
             $relyingPartyOrigin,
         );
@@ -397,6 +434,14 @@ final class AccessSecurityFlowServiceCoverageTest extends TestCase
         self::assertInstanceOf(Session::class, $session);
 
         return $session->getFlashBag()->peek($type);
+    }
+
+    private function sessionMutationRequest(string $path, string $token): Request
+    {
+        $request = $this->requestWithSession($path);
+        $request->request->set('_token', $token);
+
+        return $request;
     }
 
     private function requestWithSession(string $path): Request
