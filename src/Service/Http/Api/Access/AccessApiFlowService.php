@@ -30,6 +30,7 @@ use Symfony\Bundle\SecurityBundle\Security;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Validator\Exception\ValidationFailedException;
 use Symfony\Component\HttpKernel\Attribute\AsController;
 use Symfony\Component\RateLimiter\RateLimiterFactory;
 use Symfony\Component\Uid\Uuid;
@@ -205,6 +206,28 @@ final readonly class AccessApiFlowService
 
         try {
             $user = $this->registrationService->register($registrationRequest);
+        } catch (ValidationFailedException $exception) {
+            /** @var array<string, list<string>> $fieldErrors */
+            $fieldErrors = [];
+            foreach ($exception->getViolations() as $violation) {
+                $field = $violation->getPropertyPath();
+                if ('' === $field) {
+                    $field = '_body';
+                }
+                if ('plainPassword' === $field) {
+                    $field = 'password';
+                }
+                $fieldErrors[$field][] = (string) $violation->getMessage();
+            }
+
+            return $this->responder->error(
+                new AccessApiErrorDTO(
+                    'invalid_request',
+                    'Access API JSON surface is materialized, but request validation failed.',
+                    $fieldErrors,
+                ),
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
         } catch (AccessCompromisedPasswordException $exception) {
             return $this->responder->error(
                 new AccessApiErrorDTO('password_compromised', $exception->getMessage()),

@@ -28,7 +28,7 @@ final class AccessRegistrationServiceTest extends AccessDatabaseTestCase
 
         $request = new AccessRegistrationRequestDTO();
         $request->email = 'duplicate@accessing.local';
-        $request->plainPassword = 'duplicate-pass-123';
+        $request->plainPassword = 'Duplicate-pass-123';
         $request->displayName = 'Duplicate Tester';
 
         $registrationService->register($request);

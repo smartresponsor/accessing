@@ -29,7 +29,7 @@ final class AccessAuthenticationServiceTest extends AccessDatabaseTestCase
         $authenticationService = static::getContainer()->get(AccessAuthenticationServiceInterface::class);
 
         $email = sprintf('auth-%s@example.test', bin2hex(random_bytes(6)));
-        $password = sprintf('Auth-pass-%s', bin2hex(random_bytes(6)));
+        $password = sprintf('Auth-pass-1-%s', bin2hex(random_bytes(6)));
 
         $request = new AccessRegistrationRequestDTO();
         $request->email = $email;
@@ -66,7 +66,7 @@ final class AccessAuthenticationServiceTest extends AccessDatabaseTestCase
         $securityEventRepository = static::getContainer()->get(AccessSecurityEventRepository::class);
 
         $email = sprintf('locked-%s@example.test', bin2hex(random_bytes(6)));
-        $password = sprintf('Locked-pass-%s', bin2hex(random_bytes(6)));
+        $password = sprintf('Locked-pass-1-%s', bin2hex(random_bytes(6)));
 
         $registration = new AccessRegistrationRequestDTO();
         $registration->email = $email;
