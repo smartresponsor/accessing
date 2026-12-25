@@ -40,6 +40,16 @@ final class AccessVerificationChallengeServiceCoverageTest extends TestCase
             ->method('cleanupExpiredConsumedBefore')
             ->with(self::isInstanceOf(\DateTimeImmutable::class))
             ->willReturn(3);
+        $repository->expects(self::once())
+            ->method('retireActivePasswordRecoveryChallenges')
+            ->with(
+                self::isInstanceOf(AccessEntity::class),
+                self::callback(static function (AccessVerificationChallengeEntity $challenge): bool {
+                    return AccessVerificationChallengeType::PasswordRecovery === $challenge->getChallengeType()
+                        && !$challenge->isCompleted();
+                }),
+            )
+            ->willReturn(true);
 
         $users = $this->createMock(AccessRepositoryInterface::class);
         $users->expects(self::exactly(2))->method('save')->with(self::isInstanceOf(AccessEntity::class), true);
@@ -83,6 +93,7 @@ final class AccessVerificationChallengeServiceCoverageTest extends TestCase
         $repository->expects(self::once())
             ->method('findLatestActiveForUser')
             ->willReturn(null);
+        $repository->expects(self::never())->method('retireActivePasswordRecoveryChallenges');
 
         $service = $this->service(
             $repository,
@@ -107,6 +118,7 @@ final class AccessVerificationChallengeServiceCoverageTest extends TestCase
         $limitRepository = $this->createMock(AccessVerificationChallengeRepositoryInterface::class);
         $limitRepository->method('findLatestActiveForUser')->willReturn($challenge);
         $limitRepository->expects(self::once())->method('save')->with($challenge, true);
+        $limitRepository->expects(self::never())->method('retireActivePasswordRecoveryChallenges');
         $events = $this->createMock(AccessSecurityEventServiceInterface::class);
         $events->expects(self::once())->method('record')->with(
             AccessSecurityEventType::VerificationAttemptLimitReached,
@@ -141,6 +153,7 @@ final class AccessVerificationChallengeServiceCoverageTest extends TestCase
         $repository = $this->createMock(AccessVerificationChallengeRepositoryInterface::class);
         $repository->method('findLatestActiveForUser')->willReturnOnConsecutiveCalls($challenge, null);
         $repository->expects(self::once())->method('save')->with($challenge, true);
+        $repository->expects(self::never())->method('retireActivePasswordRecoveryChallenges');
         $events = $this->createMock(AccessSecurityEventServiceInterface::class);
         $events->expects(self::never())->method('record');
         $service = $this->service(

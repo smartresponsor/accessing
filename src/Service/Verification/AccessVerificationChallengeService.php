@@ -250,10 +250,33 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
 
     /**
      * Consume password recovery challenge with a one-time code.
+     *
+     * A matching code asks the repository to claim that persisted row and retire every
+     * other still-active password-recovery challenge for the same user. The claim requires
+     * the row to still be active. A missed claim, a wrong code, or an expired code does
+     * not retire siblings or change the password. The transaction covers rows already
+     * visible to it, not a later commit from another request.
      */
     public function consumePasswordRecovery(AccessEntity $user, string $code): bool
     {
-        return $this->consumeChallenge($user, AccessVerificationChallengeType::PasswordRecovery, $code);
+        $verificationChallenge = $this->verificationChallengeRepository->findLatestActiveForUser(
+            $user,
+            AccessVerificationChallengeType::PasswordRecovery,
+        );
+
+        if (!$verificationChallenge instanceof AccessVerificationChallengeEntity) {
+            return false;
+        }
+
+        $verificationChallenge->registerAttempt();
+
+        if (!hash_equals($verificationChallenge->getCodeHash(), $this->hashCode(trim($code)))) {
+            $this->saveMismatchedChallenge($user, $verificationChallenge, AccessVerificationChallengeType::PasswordRecovery);
+
+            return false;
+        }
+
+        return $this->verificationChallengeRepository->retireActivePasswordRecoveryChallenges($user, $verificationChallenge);
     }
 
     /**
@@ -319,17 +342,7 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
         $verificationChallenge->registerAttempt();
 
         if (!hash_equals($verificationChallenge->getCodeHash(), $this->hashCode(trim($code)))) {
-            if ($verificationChallenge->hasReachedAttemptLimit()) {
-                $verificationChallenge->consume();
-                $this->securityEventService->record(
-                    AccessSecurityEventType::VerificationAttemptLimitReached,
-                    AccessSecurityEventSeverity::Warning,
-                    $user,
-                    context: ['challengeType' => $challengeType->value],
-                );
-            }
-
-            $this->verificationChallengeRepository->save($verificationChallenge, true);
+            $this->saveMismatchedChallenge($user, $verificationChallenge, $challengeType);
 
             return null;
         }
@@ -338,6 +351,24 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
         $this->verificationChallengeRepository->save($verificationChallenge, true);
 
         return $verificationChallenge;
+    }
+
+    private function saveMismatchedChallenge(
+        AccessEntity $user,
+        AccessVerificationChallengeEntity $verificationChallenge,
+        AccessVerificationChallengeType $challengeType,
+    ): void {
+        if ($verificationChallenge->hasReachedAttemptLimit()) {
+            $verificationChallenge->consume();
+            $this->securityEventService->record(
+                AccessSecurityEventType::VerificationAttemptLimitReached,
+                AccessSecurityEventSeverity::Warning,
+                $user,
+                context: ['challengeType' => $challengeType->value],
+            );
+        }
+
+        $this->verificationChallengeRepository->save($verificationChallenge, true);
     }
 
     /**
