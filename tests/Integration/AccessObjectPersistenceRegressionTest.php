@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace App\Accessing\Tests\Integration;
 
 use App\Accessing\Entity\Access\AccessEntity;
+use App\Accessing\Entity\AccessSessionEntity;
 use App\Accessing\Repository\AccessRepository;
+use App\Accessing\Repository\AccessSessionRepository;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\ORM\EntityManager;
@@ -100,6 +102,65 @@ final class AccessObjectPersistenceRegressionTest extends TestCase
         self::assertFalse($connection->isTransactionActive());
     }
 
+    public function testSessionSurvivesPersistReloadAndUpdate(): void
+    {
+        $account = new AccessEntity('eng28-session@example.test', 'Session owner');
+        $this->repository->save($account, true);
+        $sessions = $this->sessionRepository();
+        $seenAt = new \DateTimeImmutable('2026-12-24 12:00:00');
+        $session = new AccessSessionEntity($account, ' session-keep ', '127.0.0.1', 'fixture');
+        $sessions->save($session, true);
+        $id = $session->getId();
+        self::assertNotNull($id);
+        $this->entityManager->clear();
+
+        $reloaded = $sessions->findOneBySessionIdentifier('session-keep');
+        self::assertInstanceOf(AccessSessionEntity::class, $reloaded);
+        self::assertNotSame($session, $reloaded);
+        self::assertSame($id, $reloaded->getId());
+        self::assertSame('session-keep', $reloaded->getSessionIdentifier());
+        self::assertSame('127.0.0.1', $reloaded->getIpAddress());
+        self::assertTrue($reloaded->isActive());
+        self::assertSame($account->getObjectUuid(), $reloaded->getUser()?->getObjectUuid());
+
+        $reloaded->setTrusted(true);
+        $reloaded->touch($seenAt);
+        $sessions->save($reloaded, true);
+        $this->entityManager->clear();
+
+        $updated = $sessions->findOneBySessionIdentifier('session-keep');
+        self::assertInstanceOf(AccessSessionEntity::class, $updated);
+        self::assertTrue($updated->isTrusted());
+        self::assertSame($seenAt->format('Y-m-d H:i:s'), $updated->getLastSeenAt()->format('Y-m-d H:i:s'));
+        self::assertSame('session-keep', $updated->getSessionIdentifier());
+        self::assertNull($updated->getRevokedAt());
+    }
+
+    public function testInvalidateOtherSessionsRollsBack(): void
+    {
+        $account = new AccessEntity('eng28-session-rollback@example.test', 'Session owner');
+        $this->repository->save($account, true);
+        $sessions = $this->sessionRepository();
+        $sessions->save(new AccessSessionEntity($account, 'keep'), true);
+        $sessions->save(new AccessSessionEntity($account, 'other'), true);
+
+        $connection = $this->entityManager->getConnection();
+        $connection->beginTransaction();
+        try {
+            self::assertSame(1, $sessions->invalidateOtherActiveSessions($account, 'keep'));
+            $this->entityManager->clear();
+            self::assertNull($sessions->findOneBySessionIdentifier('keep')?->getRevokedAt());
+            self::assertNotNull($sessions->findOneBySessionIdentifier('other')?->getRevokedAt());
+        } finally {
+            $connection->rollBack();
+            $this->entityManager->clear();
+        }
+
+        self::assertNull($sessions->findOneBySessionIdentifier('keep')?->getRevokedAt());
+        self::assertNull($sessions->findOneBySessionIdentifier('other')?->getRevokedAt());
+        self::assertFalse($connection->isTransactionActive());
+    }
+
     public function testDuplicateEmailRollsBackAndRetainsCommittedAccount(): void
     {
         $kept = new AccessEntity('eng28-unique@example.test', 'Kept');
@@ -141,6 +202,14 @@ final class AccessObjectPersistenceRegressionTest extends TestCase
         self::assertSame('Next', $repository->findOneByEmailAddress('eng28-unique-next@example.test')?->getDisplayName());
         self::assertSame(2, (int) $connection->fetchOne('SELECT COUNT(*) FROM access'));
         self::assertFalse($connection->isTransactionActive());
+    }
+
+    private function sessionRepository(): AccessSessionRepository
+    {
+        $registry = $this->createStub(ManagerRegistry::class);
+        $registry->method('getManagerForClass')->willReturn($this->entityManager);
+
+        return new AccessSessionRepository($registry);
     }
 
     private function countAccounts(string $email): int

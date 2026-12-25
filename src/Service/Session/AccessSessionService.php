@@ -75,10 +75,29 @@ final readonly class AccessSessionService implements AccessSessionServiceInterfa
     {
         $userSession = $this->userSessionRepository->findOneBySessionIdentifier($session->getId());
 
-        if ($userSession instanceof AccessSessionEntity && $userSession->getUser() === $user) {
+        if ($userSession instanceof AccessSessionEntity && $this->sameAccount($userSession->getUser(), $user)) {
             $userSession->invalidate();
             $this->userSessionRepository->save($userSession, true);
         }
+    }
+
+    /**
+     * A reloaded account is the same account when both rows share a persisted id.
+     * An unsaved account still has to be the same object, so a different guest cannot match it.
+     */
+    private function sameAccount(?AccessEntity $recorded, AccessEntity $actor): bool
+    {
+        if (!$recorded instanceof AccessEntity) {
+            return false;
+        }
+
+        if ($recorded === $actor) {
+            return true;
+        }
+
+        $recordedId = $recorded->getId();
+
+        return null !== $recordedId && $recordedId === $actor->getId();
     }
 
     /**

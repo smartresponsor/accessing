@@ -99,6 +99,39 @@ final class AccessSessionServiceCoverageTest extends TestCase
             ->invalidateCurrentSession($other, $session);
     }
 
+    public function testInvalidateCurrentSessionAcceptsReloadedAccountWithTheSameId(): void
+    {
+        $recorded = new AccessEntity('logout-account@example.test');
+        $actor = new AccessEntity('logout-account@example.test');
+        $stranger = new AccessEntity('other-account@example.test');
+        $id = new \ReflectionProperty(AccessEntity::class, 'id');
+        $id->setValue($recorded, 17);
+        $id->setValue($actor, 17);
+        $id->setValue($stranger, 18);
+
+        $entity = new AccessSessionEntity($recorded, 'logout-session');
+        $session = $this->createStub(SessionInterface::class);
+        $session->method('getId')->willReturn('logout-session');
+        $repository = $this->createMock(AccessSessionRepositoryInterface::class);
+        $repository->method('findOneBySessionIdentifier')->with('logout-session')->willReturn($entity);
+        $repository->expects(self::once())->method('save')->with($entity, true);
+
+        (new AccessSessionService($repository, $this->createStub(AccessSecurityEventServiceInterface::class), 30))
+            ->invalidateCurrentSession($actor, $session);
+
+        self::assertFalse($entity->isActive());
+        self::assertNotNull($entity->getInvalidatedAt());
+
+        $untouched = new AccessSessionEntity($recorded, 'logout-session');
+        $denied = $this->createMock(AccessSessionRepositoryInterface::class);
+        $denied->method('findOneBySessionIdentifier')->willReturn($untouched);
+        $denied->expects(self::never())->method('save');
+        (new AccessSessionService($denied, $this->createStub(AccessSecurityEventServiceInterface::class), 30))
+            ->invalidateCurrentSession($stranger, $session);
+
+        self::assertTrue($untouched->isActive());
+    }
+
     public function testInvalidateOtherAndCleanupDelegateToRepository(): void
     {
         $user = new AccessEntity('delegate@example.test');
