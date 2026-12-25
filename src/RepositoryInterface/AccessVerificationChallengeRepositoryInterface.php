@@ -38,12 +38,15 @@ interface AccessVerificationChallengeRepositoryInterface
      * Completes the accepted password-recovery challenge and every other still-active
      * password-recovery challenge for that user.
      *
-     * One UPDATE covers the rows visible to this database transaction, then one flush
-     * writes that same completed state. A challenge committed by another transaction
-     * after this commit is outside this scope. This is not a distributed lock.
+     * The accepted row is claimed first by its id, owner, recovery type, and active
+     * state. Exactly one updated row continues the transaction; zero rolls back without
+     * retiring siblings. Remaining active recovery rows for that user are then completed,
+     * and managed objects are aligned only after that claim. A challenge committed by
+     * another transaction after this commit is outside this scope. This is not a
+     * distributed lock.
      *
-     * Returns false, and commits nothing, when the accepted challenge is not an active
-     * password-recovery row for the user or an active row would remain.
+     * Returns false, and commits nothing, when the accepted row cannot be claimed or an
+     * active recovery row would remain.
      */
     public function retireActivePasswordRecoveryChallenges(
         AccessEntity $user,

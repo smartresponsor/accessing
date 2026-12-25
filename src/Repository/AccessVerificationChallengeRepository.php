@@ -98,8 +98,8 @@ final class AccessVerificationChallengeRepository extends ServiceEntityRepositor
      * Completes the accepted password-recovery challenge and every other still-active
      * password-recovery challenge for that user.
      *
-     * The UPDATE and the following flush share one database transaction. Rows for another
-     * user, another challenge type, or an already expired challenge stay unchanged.
+     * The accepted row is claimed inside this transaction before any sibling row changes.
+     * Managed objects stay untouched when that claim does not update exactly one row.
      * Concurrent commits that land after this transaction are outside this scope.
      */
     public function retireActivePasswordRecoveryChallenges(
@@ -107,7 +107,8 @@ final class AccessVerificationChallengeRepository extends ServiceEntityRepositor
         AccessVerificationChallengeEntity $accepted,
     ): bool {
         $completedAt = new \DateTimeImmutable();
-        if (!$this->isRetirablePasswordRecovery($accepted, $user, $completedAt)) {
+        $acceptedId = $accepted->getId();
+        if (null === $acceptedId || !$this->isRetirablePasswordRecovery($accepted, $user, $completedAt)) {
             return false;
         }
 
@@ -115,9 +116,15 @@ final class AccessVerificationChallengeRepository extends ServiceEntityRepositor
         $entityManager->beginTransaction();
 
         try {
-            $updated = $this->completeActivePasswordRecoveryRows($entityManager, $user, $completedAt);
-            $remaining = $this->countActivePasswordRecoveryRows($user, $completedAt);
-            if ($updated < 1 || $remaining > 0) {
+            $claimed = $this->claimAcceptedPasswordRecoveryRow($entityManager, $user, $acceptedId, $completedAt);
+            if (1 !== $claimed) {
+                $entityManager->rollback();
+
+                return false;
+            }
+
+            $this->completeActivePasswordRecoveryRows($entityManager, $user, $completedAt);
+            if ($this->countActivePasswordRecoveryRows($user, $completedAt) > 0) {
                 $entityManager->rollback();
 
                 return false;
@@ -135,6 +142,33 @@ final class AccessVerificationChallengeRepository extends ServiceEntityRepositor
         }
 
         return true;
+    }
+
+    private function claimAcceptedPasswordRecoveryRow(
+        EntityManagerInterface $entityManager,
+        AccessEntity $user,
+        int $acceptedId,
+        \DateTimeImmutable $completedAt,
+    ): int {
+        $updated = $entityManager->createQueryBuilder()
+            ->update(AccessVerificationChallengeEntity::class, 'challenge')
+            ->set('challenge.completed', ':completed')
+            ->set('challenge.completedAt', ':completedAt')
+            ->andWhere('challenge.id = :id')
+            ->andWhere('challenge.user = :user')
+            ->andWhere('challenge.channelType = :channelType')
+            ->andWhere('challenge.completed = false')
+            ->andWhere('challenge.expiresAt > :now')
+            ->setParameter('completed', true)
+            ->setParameter('completedAt', $completedAt)
+            ->setParameter('id', $acceptedId)
+            ->setParameter('user', $user)
+            ->setParameter('channelType', 'recovery')
+            ->setParameter('now', $completedAt)
+            ->getQuery()
+            ->execute();
+
+        return is_numeric($updated) ? (int) $updated : 0;
     }
 
     private function isRetirablePasswordRecovery(

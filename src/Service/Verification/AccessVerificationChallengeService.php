@@ -251,10 +251,11 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
     /**
      * Consume password recovery challenge with a one-time code.
      *
-     * A matching code retires that challenge and every other still-active password-recovery
-     * challenge for the same user in one repository transaction. A wrong or expired code
-     * does not retire siblings. The transaction covers rows already visible to it, not a
-     * later commit from another request.
+     * A matching code asks the repository to claim that persisted row and retire every
+     * other still-active password-recovery challenge for the same user. The claim requires
+     * the row to still be active. A missed claim, a wrong code, or an expired code does
+     * not retire siblings or change the password. The transaction covers rows already
+     * visible to it, not a later commit from another request.
      */
     public function consumePasswordRecovery(AccessEntity $user, string $code): bool
     {
