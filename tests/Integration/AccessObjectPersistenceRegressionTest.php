@@ -9,6 +9,7 @@ use App\Accessing\Entity\AccessSessionEntity;
 use App\Accessing\Repository\AccessRepository;
 use App\Accessing\Repository\AccessSessionRepository;
 use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\ORMSetup;
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -43,7 +44,7 @@ final class AccessObjectPersistenceRegressionTest extends TestCase
         self::assertNotEmpty($metadata);
         (new SchemaTool($this->entityManager))->createSchema($metadata);
 
-        $registry = $this->createMock(ManagerRegistry::class);
+        $registry = $this->createStub(ManagerRegistry::class);
         $registry->method('getManagerForClass')->willReturn($this->entityManager);
         $this->repository = new AccessRepository($registry);
     }
@@ -160,11 +161,84 @@ final class AccessObjectPersistenceRegressionTest extends TestCase
         self::assertFalse($connection->isTransactionActive());
     }
 
+    public function testDuplicateEmailRollsBackAndRetainsCommittedAccount(): void
+    {
+        $kept = new AccessEntity('eng28-unique@example.test', 'Kept');
+        $this->repository->save($kept, true);
+        $keptId = $kept->getId();
+        self::assertNotNull($keptId);
+
+        $connection = $this->entityManager->getConnection();
+        $connection->beginTransaction();
+        try {
+            $this->repository->save(new AccessEntity(' ENG28-Unique@Example.Test ', 'Rejected'), true);
+            self::fail('Duplicate email must be rejected.');
+        } catch (UniqueConstraintViolationException $exception) {
+            self::assertNotSame('', (string) $exception->getSQLState());
+        } finally {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+
+            if ($this->entityManager->isOpen()) {
+                $this->entityManager->clear();
+            }
+        }
+
+        self::assertFalse($connection->isTransactionActive());
+        self::assertSame(1, $this->countAccounts('eng28-unique@example.test'));
+        self::assertSame('Kept', $connection->fetchOne('SELECT display_name FROM access WHERE email = ?', ['eng28-unique@example.test']));
+        self::assertSame($keptId, (int) $connection->fetchOne('SELECT id FROM access WHERE email = ?', ['eng28-unique@example.test']));
+
+        $manager = $this->reopenIfClosed();
+        $repository = $this->repositoryFor($manager);
+        $repository->save(new AccessEntity('eng28-unique-next@example.test', 'Next'), true);
+        $manager->clear();
+
+        $retained = $repository->findOneByEmailAddress('eng28-unique@example.test');
+        self::assertInstanceOf(AccessEntity::class, $retained);
+        self::assertSame($keptId, $retained->getId());
+        self::assertSame('Kept', $retained->getDisplayName());
+        self::assertSame('Next', $repository->findOneByEmailAddress('eng28-unique-next@example.test')?->getDisplayName());
+        self::assertSame(2, (int) $connection->fetchOne('SELECT COUNT(*) FROM access'));
+        self::assertFalse($connection->isTransactionActive());
+    }
+
     private function sessionRepository(): AccessSessionRepository
     {
-        $registry = $this->createMock(ManagerRegistry::class);
+        $registry = $this->createStub(ManagerRegistry::class);
         $registry->method('getManagerForClass')->willReturn($this->entityManager);
 
         return new AccessSessionRepository($registry);
+    }
+
+    private function countAccounts(string $email): int
+    {
+        return (int) $this->entityManager->getConnection()->fetchOne(
+            'SELECT COUNT(*) FROM access WHERE email = ?',
+            [$email],
+        );
+    }
+
+    private function reopenIfClosed(): EntityManager
+    {
+        if ($this->entityManager->isOpen()) {
+            return $this->entityManager;
+        }
+
+        $this->entityManager = new EntityManager(
+            $this->entityManager->getConnection(),
+            $this->entityManager->getConfiguration(),
+        );
+
+        return $this->entityManager;
+    }
+
+    private function repositoryFor(EntityManager $manager): AccessRepository
+    {
+        $registry = $this->createStub(ManagerRegistry::class);
+        $registry->method('getManagerForClass')->willReturn($manager);
+
+        return new AccessRepository($registry);
     }
 }
