@@ -15,6 +15,8 @@ use App\Accessing\ServiceInterface\Verification\AccessVerificationChallengeServi
 use App\Accessing\ValueObject\AccessSecurityEventSeverity;
 use App\Accessing\ValueObject\AccessSecurityEventType;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Symfony\Component\Validator\Exception\ValidationFailedException;
+use Symfony\Component\Validator\Validation;
 
 /**
  * Defines the registration service type and its canonical responsibility within the Accessing component.
@@ -37,6 +39,16 @@ final readonly class AccessRegistrationService implements AccessRegistrationServ
      */
     public function register(AccessRegistrationRequestDTO $request): AccessEntity
     {
+        // The framework validator leaves attribute mapping off. Enforce the
+        // constraints already declared on the registration request before any write.
+        $violations = Validation::createValidatorBuilder()
+            ->enableAttributeMapping()
+            ->getValidator()
+            ->validate($request);
+        if (0 !== count($violations)) {
+            throw new ValidationFailedException($request, $violations);
+        }
+
         $user = new AccessEntity()
             ->setEmail($request->email)
             ->setDisplayName($request->displayName)
