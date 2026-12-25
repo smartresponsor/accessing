@@ -29,6 +29,8 @@ use App\Accessing\ServiceInterface\Passkey\AccessPasskeyAuthenticationServiceInt
 use App\Accessing\ServiceInterface\Recovery\AccessRecoveryServiceInterface;
 use App\Accessing\ServiceInterface\SecondFactor\AccessSecondFactorServiceInterface;
 use App\Interfacing\Contract\Template\InterfaceTemplateRenderableInterface;
+use Symfony\Component\Form\FormError;
+use Symfony\Component\Form\FormInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -38,6 +40,7 @@ use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
 use Symfony\Component\RateLimiter\RateLimiterFactory;
 use Symfony\Component\Security\Csrf\CsrfToken;
 use Symfony\Component\Security\Csrf\CsrfTokenManagerInterface;
+use Symfony\Component\Validator\Exception\ValidationFailedException;
 
 /**
  * Defines the security flow service type and its canonical responsibility within the Accessing component.
@@ -105,6 +108,10 @@ final readonly class AccessSecurityFlowService
                 $this->webFlowSupport->flash($request, 'warning', 'The verification email could not be delivered yet. Sign in now to resend it and continue activation.');
 
                 return $this->webFlowSupport->redirectTo('access.signin', [], Response::HTTP_SEE_OTHER);
+            } catch (ValidationFailedException $exception) {
+                // The form validator does not enable attribute mapping, so this rejection
+                // happens after a valid submit. Keep submitted values out of the error.
+                $this->mapRegistrationViolations($form, $data, $exception);
             } catch (\DomainException $exception) {
                 $flashType = str_starts_with($exception->getMessage(), 'An account already exists for ')
                     ? 'account_exists'
@@ -303,6 +310,70 @@ final readonly class AccessSecurityFlowService
         $this->webFlowSupport->flash($request, 'info', 'Signed out. Use another user to continue.');
 
         return $this->webFlowSupport->redirectTo('access.signin');
+    }
+
+    /**
+     * Maps service-level DTO violations onto the submitted registration form.
+     *
+     * Uses the form error_mapping (plainPassword -> plainPassword.first). Paths that
+     * do not resolve to a child stay on the root form. The violation cause and its
+     * parameters are omitted so a password or email cannot ride along in the error.
+     */
+    private function mapRegistrationViolations(FormInterface $form, AccessRegistrationRequestDTO $data, ValidationFailedException $exception): void
+    {
+        foreach ($exception->getViolations() as $violation) {
+            $this->registrationViolationTarget($form, $violation->getPropertyPath())
+                ->addError(new FormError($this->registrationViolationMessage((string) $violation->getMessage(), $data)));
+        }
+    }
+
+    private function registrationViolationTarget(FormInterface $form, string $propertyPath): FormInterface
+    {
+        $path = $propertyPath;
+        $mapping = $form->getConfig()->getOption('error_mapping');
+        if (is_array($mapping) && isset($mapping[$propertyPath]) && is_string($mapping[$propertyPath]) && '' !== $mapping[$propertyPath]) {
+            $path = $mapping[$propertyPath];
+        }
+
+        if ('' === $path) {
+            return $form;
+        }
+
+        $target = $form;
+        foreach (explode('.', $path) as $childName) {
+            if ('' === $childName || !$target->has($childName)) {
+                return $form;
+            }
+            $target = $target->get($childName);
+        }
+
+        return $target;
+    }
+
+    private function registrationViolationMessage(string $message, AccessRegistrationRequestDTO $data): string
+    {
+        $secrets = [];
+        foreach ([$data->plainPassword, $data->email, $data->displayName, $data->phoneNumber] as $value) {
+            if (!is_string($value)) {
+                continue;
+            }
+            $secret = trim($value);
+            if (strlen($secret) < 4) {
+                continue;
+            }
+            $secrets[$secret] = $secret;
+        }
+
+        if ([] !== $secrets) {
+            $ordered = array_values($secrets);
+            usort($ordered, static fn (string $left, string $right): int => strlen($right) <=> strlen($left));
+            $message = str_replace($ordered, '', $message);
+        }
+
+        $collapsed = preg_replace('/\s{2,}/', ' ', $message);
+        $message = trim(is_string($collapsed) ? $collapsed : $message);
+
+        return '' === $message ? 'The submitted value was rejected.' : $message;
     }
 
     /**
