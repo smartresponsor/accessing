@@ -253,7 +253,41 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
      */
     public function consumePasswordRecovery(AccessEntity $user, string $code): bool
     {
-        return $this->consumeChallenge($user, AccessVerificationChallengeType::PasswordRecovery, $code);
+        if (!$this->consumeChallenge($user, AccessVerificationChallengeType::PasswordRecovery, $code)) {
+            return false;
+        }
+
+        $this->retireRemainingPasswordRecoveryChallenges($user);
+
+        return true;
+    }
+
+    /**
+     * A successful recovery code retires every other still-active code for that user.
+     * Otherwise the previous code becomes the next active one.
+     */
+    private function retireRemainingPasswordRecoveryChallenges(AccessEntity $user): void
+    {
+        /** @var array<int, true> $retired */
+        $retired = [];
+        for ($index = 0; $index < 32; ++$index) {
+            $previous = $this->verificationChallengeRepository->findLatestActiveForUser(
+                $user,
+                AccessVerificationChallengeType::PasswordRecovery,
+            );
+            if (!$previous instanceof AccessVerificationChallengeEntity || $previous->isCompleted() || $previous->getExpiresAt() <= new \DateTimeImmutable()) {
+                return;
+            }
+
+            $identity = spl_object_id($previous);
+            if (isset($retired[$identity])) {
+                return;
+            }
+
+            $retired[$identity] = true;
+            $previous->consume();
+            $this->verificationChallengeRepository->save($previous, true);
+        }
     }
 
     /**
