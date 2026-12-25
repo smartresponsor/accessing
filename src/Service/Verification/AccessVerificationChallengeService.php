@@ -250,44 +250,32 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
 
     /**
      * Consume password recovery challenge with a one-time code.
+     *
+     * A matching code retires that challenge and every other still-active password-recovery
+     * challenge for the same user in one repository transaction. A wrong or expired code
+     * does not retire siblings. The transaction covers rows already visible to it, not a
+     * later commit from another request.
      */
     public function consumePasswordRecovery(AccessEntity $user, string $code): bool
     {
-        if (!$this->consumeChallenge($user, AccessVerificationChallengeType::PasswordRecovery, $code)) {
+        $verificationChallenge = $this->verificationChallengeRepository->findLatestActiveForUser(
+            $user,
+            AccessVerificationChallengeType::PasswordRecovery,
+        );
+
+        if (!$verificationChallenge instanceof AccessVerificationChallengeEntity) {
             return false;
         }
 
-        $this->retireRemainingPasswordRecoveryChallenges($user);
+        $verificationChallenge->registerAttempt();
 
-        return true;
-    }
+        if (!hash_equals($verificationChallenge->getCodeHash(), $this->hashCode(trim($code)))) {
+            $this->saveMismatchedChallenge($user, $verificationChallenge, AccessVerificationChallengeType::PasswordRecovery);
 
-    /**
-     * A successful recovery code retires every other still-active code for that user.
-     * Otherwise the previous code becomes the next active one.
-     */
-    private function retireRemainingPasswordRecoveryChallenges(AccessEntity $user): void
-    {
-        /** @var array<int, true> $retired */
-        $retired = [];
-        for ($index = 0; $index < 32; ++$index) {
-            $previous = $this->verificationChallengeRepository->findLatestActiveForUser(
-                $user,
-                AccessVerificationChallengeType::PasswordRecovery,
-            );
-            if (!$previous instanceof AccessVerificationChallengeEntity || $previous->isCompleted() || $previous->getExpiresAt() <= new \DateTimeImmutable()) {
-                return;
-            }
-
-            $identity = spl_object_id($previous);
-            if (isset($retired[$identity])) {
-                return;
-            }
-
-            $retired[$identity] = true;
-            $previous->consume();
-            $this->verificationChallengeRepository->save($previous, true);
+            return false;
         }
+
+        return $this->verificationChallengeRepository->retireActivePasswordRecoveryChallenges($user, $verificationChallenge);
     }
 
     /**
@@ -353,17 +341,7 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
         $verificationChallenge->registerAttempt();
 
         if (!hash_equals($verificationChallenge->getCodeHash(), $this->hashCode(trim($code)))) {
-            if ($verificationChallenge->hasReachedAttemptLimit()) {
-                $verificationChallenge->consume();
-                $this->securityEventService->record(
-                    AccessSecurityEventType::VerificationAttemptLimitReached,
-                    AccessSecurityEventSeverity::Warning,
-                    $user,
-                    context: ['challengeType' => $challengeType->value],
-                );
-            }
-
-            $this->verificationChallengeRepository->save($verificationChallenge, true);
+            $this->saveMismatchedChallenge($user, $verificationChallenge, $challengeType);
 
             return null;
         }
@@ -372,6 +350,24 @@ final readonly class AccessVerificationChallengeService implements AccessVerific
         $this->verificationChallengeRepository->save($verificationChallenge, true);
 
         return $verificationChallenge;
+    }
+
+    private function saveMismatchedChallenge(
+        AccessEntity $user,
+        AccessVerificationChallengeEntity $verificationChallenge,
+        AccessVerificationChallengeType $challengeType,
+    ): void {
+        if ($verificationChallenge->hasReachedAttemptLimit()) {
+            $verificationChallenge->consume();
+            $this->securityEventService->record(
+                AccessSecurityEventType::VerificationAttemptLimitReached,
+                AccessSecurityEventSeverity::Warning,
+                $user,
+                context: ['challengeType' => $challengeType->value],
+            );
+        }
+
+        $this->verificationChallengeRepository->save($verificationChallenge, true);
     }
 
     /**

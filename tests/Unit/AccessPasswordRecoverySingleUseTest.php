@@ -25,7 +25,7 @@ final class AccessPasswordRecoverySingleUseTest extends TestCase
     {
         $user = new AccessEntity('recovery-single-use@example.test');
         $repository = new AccessPasswordRecoveryChallengeRepositoryDouble();
-        $challenges = $this->challengeService($repository);
+        $challenges = $this->challengeService($repository, 3);
         $credentials = $this->createMock(AccessCredentialServiceInterface::class);
         $credentials->expects(self::once())->method('changePassword')->with($user, 'replacement-secret');
         $users = $this->createMock(AccessRepositoryInterface::class);
@@ -60,12 +60,93 @@ final class AccessPasswordRecoverySingleUseTest extends TestCase
         self::assertFalse($expired->challenge->isCompleted());
         self::assertFalse($challenges->consumePasswordRecovery($user, $expired->plainCode));
         self::assertFalse($expired->challenge->isCompleted());
+        self::assertSame(1, $repository->retirementCalls);
     }
 
-    private function challengeService(AccessVerificationChallengeRepositoryInterface $repository): AccessVerificationChallengeService
+    public function testSuccessfulRecoveryRetiresEveryActiveSiblingPastTheOldCutoff(): void
     {
+        $user = new AccessEntity('recovery-many@example.test');
+        $otherUser = new AccessEntity('recovery-other@example.test');
+        $repository = new AccessPasswordRecoveryChallengeRepositoryDouble();
+        $challenges = $this->challengeService($repository, 34);
+        $credentials = $this->createMock(AccessCredentialServiceInterface::class);
+        $credentials->expects(self::once())->method('changePassword')->with($user, 'replacement-secret');
+        $users = $this->createMock(AccessRepositoryInterface::class);
+        $users->method('findOneByEmailAddress')->with('recovery-many@example.test')->willReturn($user);
+        $users->expects(self::once())->method('save')->with($user, true);
+        $recovery = new AccessRecoveryService(
+            $users,
+            $challenges,
+            $credentials,
+            $this->createStub(AccessSecurityEventServiceInterface::class),
+            new RateLimiterFactory([
+                'id' => 'recovery_many',
+                'policy' => 'fixed_window',
+                'limit' => 10,
+                'interval' => '1 minute',
+            ], new InMemoryStorage()),
+        );
+
+        $issued = [];
+        for ($index = 0; $index < 34; ++$index) {
+            $issued[] = $challenges->issuePasswordRecovery($user);
+        }
+
+        $createdAt = new \ReflectionProperty(AccessVerificationChallengeEntity::class, 'createdAt');
+        foreach ($issued as $index => $item) {
+            $createdAt->setValue($item->challenge, new \DateTimeImmutable(sprintf('-%d minutes', 40 - $index)));
+        }
+
+        $emailChallenge = new AccessVerificationChallengeEntity(
+            $user,
+            AccessVerificationChallengeType::EmailVerification,
+            $user->getEmailAddress(),
+            'email-hash',
+            new \DateTimeImmutable('+30 minutes'),
+        );
+        $otherChallenge = new AccessVerificationChallengeEntity(
+            $otherUser,
+            AccessVerificationChallengeType::PasswordRecovery,
+            $otherUser->getEmailAddress(),
+            'other-hash',
+            new \DateTimeImmutable('+30 minutes'),
+        );
+        $expiredChallenge = new AccessVerificationChallengeEntity(
+            $user,
+            AccessVerificationChallengeType::PasswordRecovery,
+            $user->getEmailAddress(),
+            'expired-hash',
+            new \DateTimeImmutable('-5 minutes'),
+        );
+        $repository->save($emailChallenge);
+        $repository->save($otherChallenge);
+        $repository->save($expiredChallenge);
+
+        $oldest = $issued[0]->challenge;
+        $newest = $issued[33];
+        self::assertFalse($recovery->resetPassword($user->getEmailAddress(), '000000', 'wrong-secret'));
+        self::assertSame(0, $repository->retirementCalls);
+        self::assertFalse($oldest->isCompleted());
+        self::assertFalse($newest->challenge->isCompleted());
+
+        self::assertTrue($recovery->resetPassword($user->getEmailAddress(), $newest->plainCode, 'replacement-secret'));
+        self::assertSame(1, $repository->retirementCalls);
+        foreach ($issued as $item) {
+            self::assertTrue($item->challenge->isCompleted());
+        }
+        self::assertFalse($emailChallenge->isCompleted());
+        self::assertFalse($otherChallenge->isCompleted());
+        self::assertFalse($expiredChallenge->isCompleted());
+        self::assertFalse($recovery->resetPassword($user->getEmailAddress(), $issued[0]->plainCode, 'another-secret'));
+        self::assertFalse($recovery->resetPassword($user->getEmailAddress(), $newest->plainCode, 'another-secret'));
+    }
+
+    private function challengeService(
+        AccessVerificationChallengeRepositoryInterface $repository,
+        int $recoverySends,
+    ): AccessVerificationChallengeService {
         $notifications = $this->createMock(AccessSecurityNotificationServiceInterface::class);
-        $notifications->expects(self::exactly(3))->method('sendPasswordRecoveryCode');
+        $notifications->expects(self::exactly($recoverySends))->method('sendPasswordRecoveryCode');
 
         return new AccessVerificationChallengeService(
             $repository,
@@ -91,6 +172,8 @@ final class AccessPasswordRecoverySingleUseTest extends TestCase
  */
 final class AccessPasswordRecoveryChallengeRepositoryDouble implements AccessVerificationChallengeRepositoryInterface
 {
+    public int $retirementCalls = 0;
+
     /** @var list<AccessVerificationChallengeEntity> */
     private array $challenges = [];
 
@@ -136,5 +219,40 @@ final class AccessPasswordRecoveryChallengeRepositoryDouble implements AccessVer
         unset($before);
 
         return 0;
+    }
+
+    public function retireActivePasswordRecoveryChallenges(
+        AccessEntity $user,
+        AccessVerificationChallengeEntity $accepted,
+    ): bool {
+        $now = new \DateTimeImmutable();
+        if (
+            $accepted->getUser() !== $user
+            || AccessVerificationChallengeType::PasswordRecovery !== $accepted->getChallengeType()
+            || $accepted->isCompleted()
+            || $accepted->getExpiresAt() <= $now
+            || !in_array($accepted, $this->challenges, true)
+        ) {
+            return false;
+        }
+
+        ++$this->retirementCalls;
+
+        $active = [];
+        foreach ($this->challenges as $challenge) {
+            if ($challenge->getUser() !== $user || AccessVerificationChallengeType::PasswordRecovery !== $challenge->getChallengeType()) {
+                continue;
+            }
+            if ($challenge->isCompleted() || $challenge->getExpiresAt() <= $now) {
+                continue;
+            }
+            $active[] = $challenge;
+        }
+
+        foreach ($active as $challenge) {
+            $challenge->consume($now);
+        }
+
+        return null === $this->findLatestActiveForUser($user, AccessVerificationChallengeType::PasswordRecovery);
     }
 }

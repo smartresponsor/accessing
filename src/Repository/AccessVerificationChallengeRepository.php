@@ -10,6 +10,7 @@ use App\Accessing\Entity\AccessVerificationChallengeEntity;
 use App\Accessing\RepositoryInterface\AccessVerificationChallengeRepositoryInterface;
 use App\Accessing\ValueObject\AccessVerificationChallengeType;
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
+use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\Persistence\ManagerRegistry;
 
 /**
@@ -91,5 +92,152 @@ final class AccessVerificationChallengeRepository extends ServiceEntityRepositor
             ->execute();
 
         return $deletedCount;
+    }
+
+    /**
+     * Completes the accepted password-recovery challenge and every other still-active
+     * password-recovery challenge for that user.
+     *
+     * The UPDATE and the following flush share one database transaction. Rows for another
+     * user, another challenge type, or an already expired challenge stay unchanged.
+     * Concurrent commits that land after this transaction are outside this scope.
+     */
+    public function retireActivePasswordRecoveryChallenges(
+        AccessEntity $user,
+        AccessVerificationChallengeEntity $accepted,
+    ): bool {
+        $completedAt = new \DateTimeImmutable();
+        if (!$this->isRetirablePasswordRecovery($accepted, $user, $completedAt)) {
+            return false;
+        }
+
+        $entityManager = $this->getEntityManager();
+        $entityManager->beginTransaction();
+
+        try {
+            $updated = $this->completeActivePasswordRecoveryRows($entityManager, $user, $completedAt);
+            $remaining = $this->countActivePasswordRecoveryRows($user, $completedAt);
+            if ($updated < 1 || $remaining > 0) {
+                $entityManager->rollback();
+
+                return false;
+            }
+
+            $this->alignActivePasswordRecoveryChallenges($user, $accepted, $completedAt);
+            $entityManager->flush();
+            $entityManager->commit();
+        } catch (\Throwable $exception) {
+            if ($entityManager->getConnection()->isTransactionActive()) {
+                $entityManager->rollback();
+            }
+
+            throw $exception;
+        }
+
+        return true;
+    }
+
+    private function isRetirablePasswordRecovery(
+        AccessVerificationChallengeEntity $accepted,
+        AccessEntity $user,
+        \DateTimeImmutable $now,
+    ): bool {
+        if ($accepted->isCompleted() || $accepted->getExpiresAt() <= $now || 'recovery' !== $accepted->getChannelType()) {
+            return false;
+        }
+
+        return $this->sameUser($accepted->getUser(), $user);
+    }
+
+    private function completeActivePasswordRecoveryRows(
+        EntityManagerInterface $entityManager,
+        AccessEntity $user,
+        \DateTimeImmutable $completedAt,
+    ): int {
+        $updated = $entityManager->createQueryBuilder()
+            ->update(AccessVerificationChallengeEntity::class, 'challenge')
+            ->set('challenge.completed', ':completed')
+            ->set('challenge.completedAt', ':completedAt')
+            ->andWhere('challenge.user = :user')
+            ->andWhere('challenge.channelType = :channelType')
+            ->andWhere('challenge.completed = false')
+            ->andWhere('challenge.expiresAt > :now')
+            ->setParameter('completed', true)
+            ->setParameter('completedAt', $completedAt)
+            ->setParameter('user', $user)
+            ->setParameter('channelType', 'recovery')
+            ->setParameter('now', $completedAt)
+            ->getQuery()
+            ->execute();
+
+        return is_numeric($updated) ? (int) $updated : 0;
+    }
+
+    private function countActivePasswordRecoveryRows(AccessEntity $user, \DateTimeImmutable $now): int
+    {
+        $count = $this->createQueryBuilder('challenge')
+            ->select('COUNT(challenge.id)')
+            ->andWhere('challenge.user = :user')
+            ->andWhere('challenge.channelType = :channelType')
+            ->andWhere('challenge.completed = false')
+            ->andWhere('challenge.expiresAt > :now')
+            ->setParameter('user', $user)
+            ->setParameter('channelType', 'recovery')
+            ->setParameter('now', $now)
+            ->getQuery()
+            ->getSingleScalarResult();
+
+        return is_numeric($count) ? (int) $count : 0;
+    }
+
+    private function alignActivePasswordRecoveryChallenges(
+        AccessEntity $user,
+        AccessVerificationChallengeEntity $accepted,
+        \DateTimeImmutable $completedAt,
+    ): void {
+        $accepted->consume($completedAt);
+
+        $managed = $this->getEntityManager()->getUnitOfWork()->getIdentityMap()[AccessVerificationChallengeEntity::class] ?? [];
+        foreach ($managed as $challenge) {
+            if ($challenge instanceof AccessVerificationChallengeEntity) {
+                $this->consumeActivePasswordRecovery($challenge, $user, $completedAt);
+            }
+        }
+
+        foreach ($user->getVerificationChallenges() as $challenge) {
+            $this->consumeActivePasswordRecovery($challenge, $user, $completedAt);
+        }
+    }
+
+    private function consumeActivePasswordRecovery(
+        AccessVerificationChallengeEntity $challenge,
+        AccessEntity $user,
+        \DateTimeImmutable $completedAt,
+    ): void {
+        if (
+            $challenge->isCompleted()
+            || 'recovery' !== $challenge->getChannelType()
+            || $challenge->getExpiresAt() <= $completedAt
+            || !$this->sameUser($challenge->getUser(), $user)
+        ) {
+            return;
+        }
+
+        $challenge->consume($completedAt);
+    }
+
+    private function sameUser(?AccessEntity $candidate, AccessEntity $user): bool
+    {
+        if (!$candidate instanceof AccessEntity) {
+            return false;
+        }
+
+        if ($candidate === $user) {
+            return true;
+        }
+
+        $candidateId = $candidate->getId();
+
+        return null !== $candidateId && $candidateId === $user->getId();
     }
 }
