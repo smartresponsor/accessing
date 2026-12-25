@@ -55,7 +55,9 @@ final class AccessSessionRepository extends ServiceEntityRepository implements A
         $results = $this->createQueryBuilder('userSession')
             ->andWhere('userSession.user = :user')
             ->andWhere('userSession.revokedAt IS NULL')
+            ->andWhere('userSession.expiresAt > :now')
             ->setParameter('user', $user)
+            ->setParameter('now', new \DateTimeImmutable())
             ->orderBy('userSession.lastSeenAt', \SortDirection::Descending)
             ->getQuery()
             ->getResult();
